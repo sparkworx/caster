@@ -187,7 +187,11 @@ export class Mountpoint extends events.EventEmitter {
 
         if (this.autoSourceEntry !== undefined) server.rtcm.unpipe(this.autoSourceEntry);
 
-        server.close();
+        try {
+            server.close();
+        } catch (err) {
+            this.emit('error', err);
+        }
     }
 
     addClient(client: Client): void {
@@ -213,6 +217,10 @@ export class Mountpoint extends events.EventEmitter {
     close(): void {
         this.clearServer();
         this._clients.forEach((client) => this.removeClient(client));
+
+        // Release timers held by the auto source entry so closed mountpoints
+        // don't keep firing intervals for the lifetime of the process.
+        this.autoSourceEntry?.destroy();
 
         this.emit('close');
     }

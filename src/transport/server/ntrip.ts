@@ -82,6 +82,9 @@ export interface NtripTransportOptions {
     /** Maximum concurrent TCP connections from a single remote address. Default: unlimited. */
     maxConnectionsPerHost?: number;
 
+    /** Maximum concurrent RTP sessions (RTSP SETUP + plain-RTP injection combined). Each session owns a UDP socket. Default: unlimited. */
+    maxRtpSessions?: number;
+
     /** Maximum time (ms) to receive the complete request headers before the connection is destroyed. Defaults to 10000 (Node's default). */
     headersTimeout?: number;
 
@@ -253,7 +256,8 @@ export class NtripTransport extends Transport {
 
         // Wait for server and socket to open
         Promise.all([openServer, openPlainRtpSocket])
-            .then(() => this.emit('open'));
+            .then(() => this.emit('open'))
+            .catch(err => this.emit('error', err));
     }
 
     close(): void {
@@ -320,7 +324,7 @@ export class NtripTransport extends Transport {
         // Detect user agent
         req.agent = req.headers['user-agent'];
         if (req.agent === undefined && req.method === 'SOURCE')
-            req.agent = singularHeader(req.headers['source-agent']);
+            req.agent = ntripHeader(req.headers['source-agent']);
 
         // Begin forming auth request
         req.authRequest = {
@@ -543,11 +547,11 @@ export class NtripTransport extends Transport {
                 if (this.req.mountpoint === null) return this.res.error(400);
 
                 // Secret moved to header by NtripHTTPParser
-                this.req.authRequest!.credentials.secret = singularHeader(this.req.headers['ntrip-source-secret'])!;
+                this.req.authRequest!.credentials.secret = ntripHeader(this.req.headers['ntrip-source-secret'])!;
                 this.req.authRequest!.credentials.anonymous = false;
 
                 // Optional sourcetable entry
-                this.req.ntripStr = singularHeader(this.req.headers['str']);
+                this.req.ntripStr = ntripHeader(this.req.headers['str']);
 
                 if (!(await this.authenticate())) return this.res.error(401);
 
@@ -642,7 +646,7 @@ export class NtripTransport extends Transport {
                 if (this.req.mountpoint === null) return this.res.error(400);
 
                 // Optional sourcetable entry
-                this.req.ntripStr = singularHeader(this.req.headers['ntrip-str']);
+                this.req.ntripStr = ntripHeader(this.req.headers['ntrip-str']);
 
                 // Authenticate
                 if (!(await this.authenticate())) {
@@ -671,7 +675,7 @@ export class NtripTransport extends Transport {
                 if (this.req.mountpoint === null) return this.printSourcetable();
 
                 // Client position for NMEA-requesting mountpoints
-                this.req.ntripGga = singularHeader(this.req.headers['ntrip-gga']);
+                this.req.ntripGga = ntripHeader(this.req.headers['ntrip-gga']);
 
                 // Authenticate
                 if (!(await this.authenticate())) {
@@ -723,7 +727,11 @@ export class NtripTransport extends Transport {
         async accept() {
             this.res.statusVersion = 'RTSP/1.0';
 
-            this.res.setHeader('CSeq', this.req.headers['cseq'] ?? 0);
+            // Echo CSeq back as a numeric value — never reflect the raw client string,
+            // which may be a string[] (duplicate headers) or arbitrary content.
+            const cseqRaw = singularHeader(this.req.headers['cseq']);
+            const cseq = cseqRaw !== undefined ? parseInt(cseqRaw, 10) : NaN;
+            this.res.setHeader('CSeq', Number.isSafeInteger(cseq) && cseq >= 0 ? cseq : 0);
             this.res.removeHeader('Content-Length');
             this.res.removeHeader('Transfer-Encoding');
             this.res.removeHeader('Connection');
@@ -751,8 +759,11 @@ export class NtripTransport extends Transport {
         /** RTSP NTRIP v2.0 request instance processor */
         private static V2Processor = class V2Processor extends NtripTransport.RequestProcessor  {
             async accept(): Promise<void> {
-                const session = Number(this.req.headers['session']);
-                if (!isNaN(session)) this.req.rtpSession = this.transport.rtpSessions.get(session);
+                // RTP SSRC is a 32-bit unsigned integer; reject anything that isn't.
+                const sessionRaw = singularHeader(this.req.headers['session']);
+                const session = sessionRaw !== undefined ? Number(sessionRaw) : NaN;
+                if (Number.isSafeInteger(session) && session >= 0 && session <= 0xFFFFFFFF)
+                    this.req.rtpSession = this.transport.rtpSessions.get(session);
 
                 if (this.req.method === 'SETUP') {
                     await this.setup();
@@ -776,13 +787,17 @@ export class NtripTransport extends Transport {
                     return this.res.error(400, "Ntrip-Component header not included in request"); // TODO
 
                 // Parse transport header, verify RTP/GNSS and client port are present
-                this.req.rtspTransportParams = singularHeader(this.req.headers['transport'])
+                this.req.rtspTransportParams = ntripHeader(this.req.headers['transport'])
                         ?.toLowerCase()
                         .split(';');
+                // Bound the digit count so a huge "client_port=" string can't slip through to dgram.
                 this.req.rtpRemotePort = Number(this.req.rtspTransportParams
-                        ?.find(p => /^client_port=\d+$/.test(p))
+                        ?.find(p => /^client_port=[0-9]{1,5}$/.test(p))
                         ?.slice('client_port='.length));
-                if (!this.req.rtspTransportParams?.includes('rtp/gnss') || isNaN(this.req.rtpRemotePort))
+                if (!this.req.rtspTransportParams?.includes('rtp/gnss')
+                        || !Number.isInteger(this.req.rtpRemotePort)
+                        || this.req.rtpRemotePort < 1
+                        || this.req.rtpRemotePort > 65535)
                     return this.res.error(461);
 
                 if (!['ntripclient', 'ntripserver'].includes(component))
@@ -813,6 +828,12 @@ export class NtripTransport extends Transport {
             }
 
             private setupSocket() {
+                if (this.transport.options.maxRtpSessions !== undefined
+                        && this.transport.rtpSessions.size >= this.transport.options.maxRtpSessions) {
+                    this.req.rtpSocket?.close();
+                    return this.res.error(503);
+                }
+
                 const session = new NtripRtpSession(this.req.rtpSocket!);
 
                 // Keep regenerating SSRC until unused
@@ -869,7 +890,7 @@ export class NtripTransport extends Transport {
                 } else if (this.req.method === 'GET_PARAMETER') {
                     // Allow clients to update their location with Ntrip-GGA
                     if (this.req.rtpSession.type === 'client') {
-                        const gga = singularHeader(this.req.headers['ntrip-gga']);
+                        const gga = ntripHeader(this.req.headers['ntrip-gga']);
                         const connection = this.req.rtpSession.connection as Client;
                         if (gga !== undefined && connection !== undefined) connection.gga = gga;
                     }
@@ -885,12 +906,12 @@ export class NtripTransport extends Transport {
                     type = 'server';
 
                     // Optional sourcetable entry
-                    this.req.ntripStr = singularHeader(this.req.headers['ntrip-str']);
+                    this.req.ntripStr = ntripHeader(this.req.headers['ntrip-str']);
                 } else if (this.req.method === 'PLAY') {
                     type = 'client';
 
                     // Client position for NMEA-requesting mountpoints
-                    this.req.ntripGga = singularHeader(this.req.headers['ntrip-gga']);
+                    this.req.ntripGga = ntripHeader(this.req.headers['ntrip-gga']);
                 } else {
                     return this.res.error(405);
                 }
@@ -941,12 +962,12 @@ export class NtripTransport extends Transport {
                     this.req.authRequest!.type = 'server';
 
                     // Optional sourcetable entry
-                    this.req.ntripStr = singularHeader(this.req.headers['ntrip-str']);
+                    this.req.ntripStr = ntripHeader(this.req.headers['ntrip-str']);
                 } else if (this.req.method === 'GET') {
                     this.req.authRequest!.type = 'client';
 
                     // Client position for NMEA-requesting mountpoints
-                    this.req.ntripGga = singularHeader(this.req.headers['ntrip-gga']);
+                    this.req.ntripGga = ntripHeader(this.req.headers['ntrip-gga']);
                 } else {
                     return this.res.error(405);
                 }
@@ -977,6 +998,12 @@ export class NtripTransport extends Transport {
             }
 
             private setupSocket() {
+                if (this.transport.options.maxRtpSessions !== undefined
+                        && this.transport.rtpSessions.size >= this.transport.options.maxRtpSessions) {
+                    this.req.rtpSocket?.close();
+                    return this.res.error(503);
+                }
+
                 const remote = this.req.remote!.host + ':' + this.req.remote!.port;
                 this.transport.plainRtpClientSockets!.set(remote, this.req.rtpSocket!);
                 this.req.rtpSocket!.on('close', () => this.transport.plainRtpClientSockets!.delete(remote));
@@ -1057,9 +1084,11 @@ export class NtripTransport extends Transport {
 
         credentials.anonymous = true;
 
+        // Force authorization to a single string — Node typing allows string[].
+        const authHeader = singularHeader(req.headers['authorization']);
         // Basic authentication
-        if (req.headers['authorization']?.startsWith('Basic ')) {
-            const raw = req.headers['authorization'].slice('Basic '.length).trim();
+        if (authHeader?.startsWith('Basic ')) {
+            const raw = authHeader.slice('Basic '.length).trim();
             // Reject non-base64 input early — Buffer.from(_, 'base64') silently produces
             // garbage on malformed input, which would otherwise reach the AuthManager.
             if (/^[A-Za-z0-9+/]+={0,2}$/.test(raw) && raw.length <= 1024) {
@@ -1077,10 +1106,10 @@ export class NtripTransport extends Transport {
                     }
                 }
             }
-        } else if (req.headers['authorization']?.startsWith('Bearer ')) {
+        } else if (authHeader?.startsWith('Bearer ')) {
             credentials.anonymous = false;
 
-            credentials.bearer = req.headers['authorization'].slice('Bearer '.length);
+            credentials.bearer = authHeader.slice('Bearer '.length);
         }
 
         // TLS client certificate
@@ -1162,4 +1191,13 @@ class NtripCasterResponse extends ServerResponse {
 function singularHeader(value: string | string[] | undefined): string | undefined {
     if (value instanceof Array) return value[0];
     return value;
+}
+
+/** Cap on the size of any NTRIP-specific request header we hold onto. Anything bigger is treated as absent. */
+const MAX_NTRIP_HEADER_BYTES = 512;
+
+function ntripHeader(value: string | string[] | undefined): string | undefined {
+    const v = singularHeader(value);
+    if (v === undefined) return undefined;
+    return Buffer.byteLength(v, 'utf8') <= MAX_NTRIP_HEADER_BYTES ? v : undefined;
 }

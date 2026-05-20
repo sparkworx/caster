@@ -115,6 +115,9 @@ export class AutoSourceEntry extends stream.Writable {
     private navSystemsInitialSet = true;
     private rtcmVersion: RtcmVersion = RtcmVersion.V3_0;
 
+    /** Every setTimeout/setInterval handle owned by this entry. Cleared on _destroy so closed mountpoints don't leak timers. */
+    private readonly timers: ReturnType<typeof setTimeout>[] = [];
+
     constructor(private readonly mountpoint: Mountpoint, options?: Partial<AutoSourceEntryOptions>) {
         super({objectMode: true});
 
@@ -147,41 +150,41 @@ export class AutoSourceEntry extends stream.Writable {
             this.geoNames = new GeoNames(options?.geoNamesPlaces);
 
         if (this.options.formatDetails) {
-            setInterval(() => this.updateFormatDetails(), MESSAGES_UPDATE_INTERVAL);
-            setInterval(() => this.truncateFormatDetails(), MESSAGES_TIMEOUT_INTERVAL);
+            this.timers.push(setInterval(() => this.updateFormatDetails(), MESSAGES_UPDATE_INTERVAL));
+            this.timers.push(setInterval(() => this.truncateFormatDetails(), MESSAGES_TIMEOUT_INTERVAL));
         }
 
         if (this.options.carrier) {
-            setInterval(() => {
+            this.timers.push(setInterval(() => {
                 this.carriers.l1 = false;
                 this.carriers.l2 = false;
                 this.options.carrier = true;
-            }, CARRIER_RESET_INTERVAL);
-            setTimeout(() => {
-                setInterval(() => {
+            }, CARRIER_RESET_INTERVAL));
+            this.timers.push(setTimeout(() => {
+                this.timers.push(setInterval(() => {
                     this.options.carrier = false;
                     this.updateCarriers();
-                }, CARRIER_RESET_INTERVAL);
+                }, CARRIER_RESET_INTERVAL));
 
                 this.options.carrier = false;
                 this.carriersInitialSet = false;
-            }, CARRIER_SAMPLING_TIMEOUT);
+            }, CARRIER_SAMPLING_TIMEOUT));
         }
 
         if (this.options.navSystems) {
-            setInterval(() => {
+            this.timers.push(setInterval(() => {
                 this.navSystems = [];
                 this.options.navSystems = true;
-            }, NAV_SYSTEMS_RESET_INTERVAL);
-            setTimeout(() => {
-                setInterval(() => {
+            }, NAV_SYSTEMS_RESET_INTERVAL));
+            this.timers.push(setTimeout(() => {
+                this.timers.push(setInterval(() => {
                     this.options.navSystems = false;
                     this.updateNavSystems();
-                }, NAV_SYSTEMS_RESET_INTERVAL);
+                }, NAV_SYSTEMS_RESET_INTERVAL));
 
                 this.options.navSystems = false;
                 this.navSystemsInitialSet = false;
-            }, NAV_SYSTEMS_SAMPLING_TIMEOUT);
+            }, NAV_SYSTEMS_SAMPLING_TIMEOUT));
         }
 
         if (this.options.bitrate)
@@ -328,9 +331,9 @@ export class AutoSourceEntry extends stream.Writable {
     private updateBitrate(old: number, warmup: number) {
         const current = this.mountpoint.stats.in;
         this.sourceEntry.bitrate = Math.round((current - old) * 8 * 1000 / (BITRATE_UPDATE_INTERVAL >> warmup));
-        setTimeout(() => {
+        this.timers.push(setTimeout(() => {
             this.updateBitrate(current, Math.max(0, warmup - 1))
-        }, BITRATE_UPDATE_INTERVAL >> Math.max(0, warmup - 1));
+        }, BITRATE_UPDATE_INTERVAL >> Math.max(0, warmup - 1)));
     }
 
     private updateRtcmVersion(val: RtcmVersion) {
@@ -370,5 +373,11 @@ export class AutoSourceEntry extends stream.Writable {
                 (this.carriers.l2 ?
                         Sourcetable.CarrierPhaseInformation.L1_L2 : Sourcetable.CarrierPhaseInformation.L1)
                 : Sourcetable.CarrierPhaseInformation.None;
+    }
+
+    _destroy(error: Error | null, callback: (error?: Error | null) => void): void {
+        for (const t of this.timers) clearTimeout(t as unknown as NodeJS.Timeout);
+        this.timers.length = 0;
+        callback(error);
     }
 }
