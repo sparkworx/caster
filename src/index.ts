@@ -22,7 +22,7 @@ NtripHTTPParser.bind();
 
 export {Caster, CasterParameters, CasterTransportInterface, CasterTransportDefinition, CasterConnectionParameters} from './caster';
 
-export {AuthRequest, AuthResponse, AuthCredentials, AuthManager} from './auth';
+export {AuthRequest, AuthResponse, AuthCredentials, AuthManager, safeCompare} from './auth';
 
 export {Connection, Server, Client} from './connection';
 

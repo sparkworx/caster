@@ -25,7 +25,7 @@
     "@ntrip/geonames": "^1.0.0",
     "@gnss/nmea": "^0.1.2",
     "@gnss/rtcm": "^0.1.5",
-    "chalk": "^4.1.1",
+    "chalk": "^4.1.2",
     "http-parser-ts": "^0.1.3",
     "verror": "^1.10.0"
   },
@@ -45,6 +45,29 @@
     "ts-jest": "^27.0.4",
     "ts-node-dev": "^1.1.8",
     "typescript": "^4.3.5"
+  },
+  "overrides": {
+    "@babel/traverse": "^7.23.2",
+    "@babel/helpers": "^7.26.10",
+    "ansi-regex": "^5.0.1",
+    "brace-expansion": "^1.1.13",
+    "braces": "^3.0.3",
+    "cross-spawn": "^7.0.5",
+    "form-data": "^3.0.4",
+    "json5": "^2.2.2",
+    "lodash": "^4.17.24",
+    "micromatch": "^4.0.8",
+    "minimatch": "^3.1.4",
+    "minimist": "^1.2.6",
+    "picomatch": "^2.3.2",
+    "semver": "^7.5.2",
+    "simple-get": "^3.1.1",
+    "tar-fs": "^2.1.4",
+    "tmpl": "^1.0.5",
+    "tough-cookie": "^4.1.3",
+    "word-wrap": "^1.2.4",
+    "ws": "^7.5.10",
+    "js-yaml": "^3.14.2"
   },
   "readmeFilename": "README.md"
 }

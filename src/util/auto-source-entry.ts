@@ -44,6 +44,7 @@ const MESSAGES_TIMING_MAX_INTERVAL = 2 * 60 * 1000;
 const MESSAGES_TIMING_TRUNCATE_TIMEOUT = 10 * 60 * 1000;
 const MESSAGES_UPDATE_INTERVAL = 5 * 1000;
 const MESSAGES_TIMEOUT_INTERVAL = 30 * 60 * 1000;
+const MESSAGES_MAX_TYPES = 256;
 const NAV_SYSTEMS_SAMPLING_TIMEOUT = 15 * 1000;
 const NAV_SYSTEMS_RESET_INTERVAL = 15 * 60 * 1000;
 
@@ -269,6 +270,20 @@ export class AutoSourceEntry extends stream.Writable {
         const current = Date.now();
 
         if (!this.messages.has(type)) {
+            // Evict oldest entry when capacity is reached so a misbehaving
+            // publisher cannot grow this map without bound.
+            if (this.messages.size >= MESSAGES_MAX_TYPES) {
+                let oldestType: RtcmMessageType | undefined;
+                let oldestLast = Infinity;
+                for (const [t, timing] of this.messages) {
+                    if (timing.last < oldestLast) {
+                        oldestLast = timing.last;
+                        oldestType = t;
+                    }
+                }
+                if (oldestType !== undefined) this.messages.delete(oldestType);
+            }
+
             this.messages.set(type, {
                 last: current,
                 timings: []

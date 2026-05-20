@@ -450,10 +450,28 @@ export namespace Sourcetable {
      *
      * @param filters Parsed advanced filter list
      */
+    /** Caps to keep the regex-based filter compiler out of ReDoS territory. */
+    const FILTER_MAX_LENGTH = 256;
+    const FILTER_MAX_COUNT = 16;
+    const FILTER_MAX_NESTING = 4;
+    /** Whitelist of characters allowed in a filter term — rejects any input the compiler can't safely handle. */
+    const FILTER_ALLOWED_CHARS = /^[A-Za-z0-9_.\-|()!*+<>= ~,/:]*$/;
+
     export function parseAdvancedFilters(filters: (string | undefined)[]): AdvancedFilterList {
+        if (filters.length > FILTER_MAX_COUNT) throw new Error('Too many filter terms');
         return filters.map(filter => {
             // Undefined filters are ignored
             if (filter === undefined || filter.length === 0) return undefined;
+
+            // Bound input size before any further parsing — guards against ReDoS in the
+            // regex transformations below and against pathological filter complexity.
+            if (filter.length > FILTER_MAX_LENGTH) throw new Error('Filter term too long');
+            if (!FILTER_ALLOWED_CHARS.test(filter)) throw new Error('Filter contains invalid characters');
+            let depth = 0;
+            for (const ch of filter) {
+                if (ch === '(') { depth++; if (depth > FILTER_MAX_NESTING) throw new Error('Filter nesting too deep'); }
+                else if (ch === ')') depth--;
+            }
 
             // Strings not containing any special characters are treated as simple filters
             if (FILTER_SIMPLE_CHECK.test(filter)) return filter;

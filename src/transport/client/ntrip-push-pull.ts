@@ -126,8 +126,7 @@ export class NtripPushPullTransport extends SingleConnectionTransport {
             host: this.options.remote.host,
             port: this.options.remote.port,
             agent: this.agent,
-            headers: {},
-            rejectUnauthorized: false
+            headers: {}
         };
 
         if (this.options.credentials?.basic !== undefined) {

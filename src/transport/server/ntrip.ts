@@ -29,6 +29,7 @@ import {Sourcetable} from "../../sourcetable";
 import dgram = require('dgram');
 import http = require('http');
 import https = require('https');
+import net = require('net');
 import stream = require('stream');
 import tls = require('tls');
 import url = require('url');
@@ -74,6 +75,18 @@ export interface NtripTransportOptions {
 
     browserFavicon?: () => Buffer;
     browserStreamAccess?: boolean;
+
+    /** Maximum concurrent TCP connections across all remote hosts. Connections beyond the cap are immediately destroyed. Default: unlimited. */
+    maxConnections?: number;
+
+    /** Maximum concurrent TCP connections from a single remote address. Default: unlimited. */
+    maxConnectionsPerHost?: number;
+
+    /** Maximum time (ms) to receive the complete request headers before the connection is destroyed. Defaults to 10000 (Node's default). */
+    headersTimeout?: number;
+
+    /** Absolute deadline (ms) for an HTTP request, applied before any subscription is upgraded to a long-lived stream. Defaults to 30000. */
+    requestTimeout?: number;
 }
 
 export interface NtripTransportConnectionProperties {
@@ -122,6 +135,11 @@ export class NtripTransport extends Transport {
 
     /** Map of session numbers to RTP sessions */
     private readonly rtpSessions: Map<number, RtpSessionInfo> = new Map();
+
+    /** Active TCP connections — counted for maxConnections enforcement. */
+    private readonly activeConnections: Set<net.Socket> = new Set();
+    /** Per-remote-address connection counts — checked against maxConnectionsPerHost. */
+    private readonly hostConnectionCounts: Map<string, number> = new Map();
 
     /** Transport options */
     private readonly options: NtripTransportOptions = {
@@ -181,6 +199,17 @@ export class NtripTransport extends Transport {
         this.server.on('request', (req, res) => this.accept(req, res));
         this.server.keepAliveTimeout = 10000;
         this.server.timeout = 10000;
+        // Absolute slow-loris mitigations (Node 18+). headersTimeout caps the time to
+        // receive the full request line + headers; requestTimeout caps the total time
+        // for a request prior to any stream upgrade. Both apply only at the HTTP layer
+        // and are disabled by Node once we hijack the socket for stream subscription.
+        this.server.headersTimeout = this.options.headersTimeout ?? 10000;
+        this.server.requestTimeout = this.options.requestTimeout ?? 30000;
+
+        // Per-connection accounting for maxConnections / maxConnectionsPerHost.
+        // For HTTPS this fires with the raw TCP socket before TLS handshake — exactly
+        // what we want for slow-loris-on-TLS protection.
+        this.server.on('connection', socket => this.trackConnection(socket));
 
         // Client error handling
         this.server.on('clientError', (err, socket) => {
@@ -237,6 +266,34 @@ export class NtripTransport extends Transport {
         Promise.all([closeServer, closePlainRtpSocket])
             .then(() => this.emit('close'))
             .catch(err => this.emit('error', err)); // TODO
+    }
+
+    private trackConnection(socket: net.Socket): void {
+        const remote = socket.remoteAddress ?? 'unknown';
+
+        if (this.options.maxConnections !== undefined
+                && this.activeConnections.size >= this.options.maxConnections) {
+            socket.destroy();
+            return;
+        }
+        if (this.options.maxConnectionsPerHost !== undefined) {
+            const count = this.hostConnectionCounts.get(remote) ?? 0;
+            if (count >= this.options.maxConnectionsPerHost) {
+                socket.destroy();
+                return;
+            }
+            this.hostConnectionCounts.set(remote, count + 1);
+        }
+
+        this.activeConnections.add(socket);
+        socket.once('close', () => {
+            this.activeConnections.delete(socket);
+            if (this.options.maxConnectionsPerHost !== undefined) {
+                const count = this.hostConnectionCounts.get(remote) ?? 0;
+                if (count <= 1) this.hostConnectionCounts.delete(remote);
+                else this.hostConnectionCounts.set(remote, count - 1);
+            }
+        });
     }
 
     private async accept(req: NtripCasterRequest, res: NtripCasterResponse): Promise<void> {
@@ -543,7 +600,15 @@ export class NtripTransport extends Transport {
 
             private async printSourcetable(): Promise<void> {
                 this.res.statusVersion = 'SOURCETABLE';
-                const sourceTable = await this.transport.getSourcetable(this.req.query?.query);
+                let sourceTable: string;
+                try {
+                    sourceTable = await this.transport.getSourcetable(this.req.query?.query);
+                } catch (error) {
+                    this.transport.emit('clientError', newClientError({
+                        remote: this.req.remote
+                    }, error, 'Invalid sourcetable filter'));
+                    return this.res.error(400, 'Invalid sourcetable filter');
+                }
                 this.res.setHeader('Connection', 'close');
                 this.res.setHeader('Server', 'NTRIP ' + Caster.NAME + '/1.0');
                 this.res.setHeader('Content-Type', 'text/plain');
@@ -581,8 +646,8 @@ export class NtripTransport extends Transport {
 
                 // Authenticate
                 if (!(await this.authenticate())) {
-                    this.res.setHeader('WWW-Authenticate', `Basic realm="/${this.req.mountpoint}"`);
-                    return this.res.error(401, `Mountpoint ${this.req.mountpoint} requires authentication, or provided credentials were invalid`);
+                    this.res.setHeader('WWW-Authenticate', `Basic realm="ntrip"`);
+                    return this.res.error(401, 'Authentication required');
                 }
 
                 try {
@@ -610,8 +675,8 @@ export class NtripTransport extends Transport {
 
                 // Authenticate
                 if (!(await this.authenticate())) {
-                    this.res.setHeader('WWW-Authenticate', `Basic realm="/${this.req.mountpoint}"`);
-                    return this.res.error(401, `Mountpoint ${this.req.mountpoint} requires authentication, or provided credentials were invalid`);
+                    this.res.setHeader('WWW-Authenticate', `Basic realm="ntrip"`);
+                    return this.res.error(401, 'Authentication required');
                 }
 
                 try {
@@ -639,7 +704,12 @@ export class NtripTransport extends Transport {
                 try {
                     sourcetable = await this.transport.getSourcetable(this.req.query?.query);
                 } catch (error) {
-                    return this.res.error(400, `Error filtering sourcetable: ${error.message}`);
+                    // Don't reflect filter input or parser internals back to the client —
+                    // surface diagnostics to operators via the clientError event instead.
+                    this.transport.emit('clientError', newClientError({
+                        remote: this.req.remote
+                    }, error, 'Invalid sourcetable filter'));
+                    return this.res.error(400, 'Invalid sourcetable filter');
                 }
 
                 this.res.setHeader('Content-Type', this.req.ntripAgent ? 'gnss/sourcetable' : 'text/plain');
@@ -989,15 +1059,22 @@ export class NtripTransport extends Transport {
 
         // Basic authentication
         if (req.headers['authorization']?.startsWith('Basic ')) {
-            credentials.anonymous = false;
-
-            let basic = req.headers['authorization'].slice('Basic '.length);
-            basic = Buffer.from(basic, 'base64').toString();
-            let separator = basic.indexOf(':');
-            if (separator >= 0) {
-                credentials.basic = {
-                    username: basic.slice(0, separator),
-                    password: basic.slice(separator + 1)
+            const raw = req.headers['authorization'].slice('Basic '.length).trim();
+            // Reject non-base64 input early — Buffer.from(_, 'base64') silently produces
+            // garbage on malformed input, which would otherwise reach the AuthManager.
+            if (/^[A-Za-z0-9+/]+={0,2}$/.test(raw) && raw.length <= 1024) {
+                const decoded = Buffer.from(raw, 'base64').toString('utf8');
+                // U+FFFD replacement char => invalid UTF-8 bytes => reject rather than
+                // hand a corrupted username/password to the auth backend.
+                if (!decoded.includes('�')) {
+                    const separator = decoded.indexOf(':');
+                    if (separator >= 0) {
+                        credentials.anonymous = false;
+                        credentials.basic = {
+                            username: decoded.slice(0, separator),
+                            password: decoded.slice(separator + 1)
+                        };
+                    }
                 }
             }
         } else if (req.headers['authorization']?.startsWith('Bearer ')) {

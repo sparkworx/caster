@@ -16,6 +16,23 @@
  * along with this program. If not, see <https://www.gnu.org/licenses/>.
  */
 
+import {timingSafeEqual} from 'crypto';
+
+/**
+ * Constant-time string comparison for credentials. AuthManager implementations
+ * should use this for any secret-vs-secret comparison (passwords, bearer tokens,
+ * source secrets) to avoid leaking length-prefix information through timing.
+ */
+export function safeCompare(a: string, b: string): boolean {
+    const ab = Buffer.from(a, 'utf8');
+    const bb = Buffer.from(b, 'utf8');
+    if (ab.length !== bb.length) {
+        timingSafeEqual(ab, ab);
+        return false;
+    }
+    return timingSafeEqual(ab, bb);
+}
+
 export interface AuthRequest {
     type?: 'server' | 'client';
     mountpoint: string | null;
@@ -44,5 +61,12 @@ export interface AuthCredentials {
 }
 
 export interface AuthManager {
+    /**
+     * Authenticate an incoming NTRIP request. Implementations MUST use a
+     * constant-time comparison (e.g. {@link safeCompare}) when checking
+     * passwords, bearer tokens, and source secrets — using `===` exposes
+     * a timing side-channel that lets an attacker recover the credential
+     * one character at a time.
+     */
     authenticate(request: AuthRequest): Promise<AuthResponse>;
 }

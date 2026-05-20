@@ -37,7 +37,7 @@ export interface MountpointOptions {
     hidden?: boolean;
 }
 
-const MOUNTPOINT_NAME_REGEX = /^[A-Za-z0-9-_.]{1,100}$/;
+const MOUNTPOINT_NAME_REGEX = /^[A-Za-z0-9_-]{1,100}$/;
 
 const STATS_RATE_RUNNING_AVERAGE_ALPHA = 0.90;
 
@@ -113,7 +113,7 @@ export class Mountpoint extends events.EventEmitter {
         this.options = options = {...DEFAULT_OPTIONS, ...options};
 
         if (!MOUNTPOINT_NAME_REGEX.test(name))
-            throw new Error(`Mountpoint name (${name}) contains invalid characters: must be 1..100 characters, A-Za-z0-9.-_`);
+            throw new Error(`Mountpoint name (${name}) contains invalid characters: must be 1..100 characters, A-Za-z0-9-_`);
 
         this.name = name;
         this.sourceEntry = new Sourcetable.SourceEntry(name);
